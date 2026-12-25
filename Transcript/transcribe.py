@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from faster_whisper import WhisperModel
@@ -131,6 +132,24 @@ def detect_ar_en(model, wav_path, clips=5, clip_sec=30):
     return lang, max(ar_score, en_score) / total_score
 
 
+def save_partial(path, payload):
+    """حفظ ذري لملف التقدم، عشان لو العملية وقفت نقدر نكمل بـ --resume."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_partial(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        segs = data.get("segments") or []
+        if segs and all("start" in x and "end" in x and "text" in x for x in segs):
+            return data
+    except Exception:
+        pass
+    return None
+
+
 def clean_text(text: str, corrections: list[tuple[str, str]]) -> str:
     text = text.strip()
     # تطبيق التصحيحات (الأطول أولاً)
@@ -156,6 +175,12 @@ def main():
     ap.add_argument("--subject", default="", help="موضوع المحاضرة (اختياري)، مثلاً: أمراض الرئة")
     ap.add_argument("--out", default=None, help="اسم الملفات الناتجة (الافتراضي: اسم المحاضرة)")
     ap.add_argument("--cpu", action="store_true", help="اجبار التشغيل على المعالج (لو الكارت عمل مشاكل)")
+    ap.add_argument("--lecture-id", default=None,
+                    help="معرف المحاضرة اللي هيتكتب في JSON (الافتراضي: اسم ملف الخرج)")
+    ap.add_argument("--resume", action="store_true",
+                    help="يكمل من ملف التقدم <out>_transcript.partial.json لو موجود")
+    ap.add_argument("--fallback-lang", default="ar", choices=["ar", "en", "none"],
+                    help="اللغة الاحتياطية لو اكتشاف اللغة فشل (الافتراضي ar؛ none = وقف بخطأ)")
     args = ap.parse_args()
 
     src = Path(args.input)
@@ -163,6 +188,12 @@ def main():
         sys.exit(f"الملف مش موجود: {src}")
 
     out_stem = Path(args.out) if args.out else src.with_suffix("")
+    lecture_id = args.lecture_id or out_stem.name
+    partial_path = out_stem.with_name(out_stem.name + "_transcript.partial.json")
+    resumed = load_partial(partial_path) if args.resume else None
+    resume_offset = float(resumed["segments"][-1]["end"]) if resumed else 0.0
+    if resumed:
+        print(f"استكمال من {fmt_time(resume_offset)} ({len(resumed['segments'])} مقطع محفوظ)")
     lang = None if args.lang == "auto" else args.lang
 
     # الجهاز والموديل
@@ -203,7 +234,11 @@ def main():
             print("جاري تحديد اللغة (عربي ولا إنجليزي)...")
             lang, conf = detect_ar_en(model, wav)
             if lang is None:
-                sys.exit("مقدرتش أحدد اللغة (الصوت ساكت أو مش واضح). جرّب --lang ar أو --lang en")
+                if args.fallback_lang == "none":
+                    sys.exit("مقدرتش أحدد اللغة (الصوت ساكت أو مش واضح). جرّب --lang ar أو --lang en")
+                lang = args.fallback_lang
+                print(f"تنبيه: اكتشاف اللغة فشل، هستخدم اللغة الاحتياطية: {lang} "
+                      "(غيّرها بـ --fallback-lang أو حدد --lang بنفسك)")
             name = "عربي" if lang == "ar" else "إنجليزي"
             print(f"اللغة المكتشفة: {name} (ثقة {conf:.0%})")
             if conf < 0.6:
@@ -211,9 +246,15 @@ def main():
 
         prompt = build_prompt(lang, args.subject, terms)
 
+        work_wav = wav
+        if resume_offset > 0:
+            work_wav = Path(tmp) / "audio_resume.wav"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(resume_offset),
+                            "-i", str(wav), "-ac", "1", "-ar", "16000", str(work_wav)], check=True)
+
         print("جاري التحويل لنص...")
         segments, info = model.transcribe(
-            str(wav),
+            str(work_wav),
             language=lang,
             task="transcribe",
             beam_size=5,
@@ -227,15 +268,27 @@ def main():
             no_speech_threshold=0.6,
         )
 
-        results = []
-        total = info.duration or 1
-        for seg in segments:
-            text = clean_text(seg.text, corrections)
-            if not text:
-                continue
-            results.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": text})
-            pct = min(100, int(seg.end / total * 100))
-            print(f"[{pct:3d}%] [{fmt_time(seg.start)}] {text}")
+        results = list(resumed["segments"]) if resumed else []
+        duration = resume_offset + (info.duration or 0)
+        total = duration or 1
+        last_save = time.time()
+        try:
+            for seg in segments:
+                text = clean_text(seg.text, corrections)
+                if not text:
+                    continue
+                start, end = seg.start + resume_offset, seg.end + resume_offset
+                results.append({"start": round(start, 2), "end": round(end, 2), "text": text})
+                if len(results) % 25 == 0 or time.time() - last_save > 30:
+                    save_partial(partial_path, {"lecture_id": lecture_id, "source": src.name,
+                        "language": lang, "duration": duration, "complete": False, "segments": results})
+                    last_save = time.time()
+                pct = min(100, int(end / total * 100))
+                print(f"[{pct:3d}%] [{fmt_time(start)}] {text}")
+        except KeyboardInterrupt:
+            save_partial(partial_path, {"lecture_id": lecture_id, "source": src.name,
+                "language": lang, "duration": duration, "complete": False, "segments": results})
+            sys.exit(f"اتوقف. التقدم محفوظ في {partial_path} — كمل بنفس الأمر + --resume")
 
     # حفظ النتائج
     txt_path = out_stem.with_name(out_stem.name + "_transcript.txt")
@@ -248,7 +301,8 @@ def main():
 
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(
-            {"source": src.name, "language": info.language, "duration": info.duration, "segments": results},
+            {"lecture_id": lecture_id, "source": src.name, "language": lang,
+             "duration": duration, "segments": results},
             f, ensure_ascii=False, indent=2,
         )
 
@@ -256,6 +310,7 @@ def main():
         for i, r in enumerate(results, 1):
             f.write(f"{i}\n{fmt_time(r['start'], True)} --> {fmt_time(r['end'], True)}\n{r['text']}\n\n")
 
+    partial_path.unlink(missing_ok=True)
     print("\nخلصنا. الملفات:")
     print(" -", txt_path)
     print(" -", json_path, "(ده اللي هيدخل على الـ RAG)")

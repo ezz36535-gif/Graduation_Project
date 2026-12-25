@@ -1,2 +1,8 @@
 faster-whisper==1.2.1
 av<17
+
+# ملحوظة GPU: على بيئات CUDA 13 (زي Kaggle حاليًا) faster-whisper/ctranslate2
+# بيحتاج مكتبات CUDA 12 جنبه، وإلا هيقع بـ libcublas/libcudnn مش موجودة:
+#   pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
+#   export LD_LIBRARY_PATH=$(python -c "import nvidia.cublas.lib,os;print(os.path.dirname(nvidia.cublas.lib.__file__))"):$(python -c "import nvidia.cudnn.lib,os;print(os.path.dirname(nvidia.cudnn.lib.__file__))"):$LD_LIBRARY_PATH
+# على CPU أو CUDA 12 مش محتاج أي حاجة من ده.

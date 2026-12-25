@@ -1,4 +1,6 @@
 """توليد الـ Notes والـ Quiz من محتوى المحاضرة فقط."""
+import os
+
 from pydantic import BaseModel, Field
 
 import llm
@@ -22,8 +24,46 @@ class Quiz(BaseModel):
     questions: list[Question]
 
 
+# فوق الحد ده منبعتش المحاضرة كلها في طلب واحد: بنلخص مجموعات الأول (map)
+# وبعدين نولد من الملخصات (reduce). تحت الحد السلوك زي v1 بالظبط.
+MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "60000"))
+GROUP_CHARS = int(os.getenv("GROUP_CHARS", "30000"))
+
+
 def _context(chunks):
     return "\n\n".join(f"[جزء {c['index']}]\n{c['text']}" for c in chunks)
+
+
+def _groups(chunks):
+    group, size = [], 0
+    for c in chunks:
+        n = len(c["text"]) + 20
+        if group and size + n > GROUP_CHARS:
+            yield group
+            group, size = [], 0
+        group.append(c)
+        size += n
+    if group:
+        yield group
+
+
+def _condensed_context(chunks):
+    """نص المحاضرة جاهز للإرسال: كامل لو قصير، وملخصات مجموعات لو طويل.
+    أرقام الأجزاء [جزء N] بتفضل موجودة عشان مصدر الكويز يفضل بتوقيت حقيقي."""
+    full = _context(chunks)
+    if len(full) <= MAX_CONTEXT_CHARS:
+        return full
+    summaries = []
+    for group in _groups(chunks):
+        prompt = f"""لخص الجزء ده من محاضرة في نقاط مركزة بالعربي، وحافظ على المصطلحات الإنجليزية.
+اكتب قبل كل نقطة رقم الجزء اللي جت منه بصيغة [جزء N] زي ما هو في النص، ومتضيفش معلومة من عندك.
+
+{RULES}
+
+نص المحاضرة:
+{_context(group)}"""
+        summaries.append(llm.ask(prompt))
+    return "\n\n".join(summaries)
 
 
 def make_notes(chunks):
@@ -35,7 +75,7 @@ def make_notes(chunks):
 {RULES}
 
 نص المحاضرة:
-{_context(chunks)}"""
+{_condensed_context(chunks)}"""
     return llm.ask(prompt)
 
 
@@ -48,7 +88,7 @@ correct_index بيبدأ من 0، وغيّر مكان الإجابة الصحي�
 {RULES}
 
 نص المحاضرة:
-{_context(chunks)}"""
+{_condensed_context(chunks)}"""
     quiz = Quiz.model_validate_json(llm.ask(prompt, schema=Quiz))
     return format_quiz(lecture_id, chunks, quiz, count)
 
