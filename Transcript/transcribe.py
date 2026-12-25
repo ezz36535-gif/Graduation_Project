@@ -179,6 +179,9 @@ def main():
                     help="معرف المحاضرة اللي هيتكتب في JSON (الافتراضي: اسم ملف الخرج)")
     ap.add_argument("--resume", action="store_true",
                     help="يكمل من ملف التقدم <out>_transcript.partial.json لو موجود")
+    ap.add_argument("--correct-terms", action="store_true",
+                    help="بعد التفريغ: تصحيح المصطلحات بالـ LLM في ملف منفصل "
+                         "<name>_transcript_corrected.json (الأصل مبيتعدلش؛ محتاج GEMINI_API_KEY)")
     ap.add_argument("--fallback-lang", default="ar", choices=["ar", "en", "none"],
                     help="اللغة الاحتياطية لو اكتشاف اللغة فشل (الافتراضي ar؛ none = وقف بخطأ)")
     args = ap.parse_args()
@@ -311,6 +314,23 @@ def main():
             f.write(f"{i}\n{fmt_time(r['start'], True)} --> {fmt_time(r['end'], True)}\n{r['text']}\n\n")
 
     partial_path.unlink(missing_ok=True)
+
+    if args.correct_terms:
+        # مرحلة اختيارية منفصلة: فشلها ميوقعش التفريغ، والأصل مبيتلمسش
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "RAG" / "rag"))
+            import correct as correct_module
+            data = {"lecture_id": lecture_id, "source": src.name,
+                    "language": lang, "duration": duration, "segments": results}
+            corrected = correct_module.correct_transcript(data)
+            corrected_path = out_stem.with_name(out_stem.name + "_transcript_corrected.json")
+            corrected_path.write_text(
+                json.dumps(corrected, ensure_ascii=False, indent=2), encoding="utf-8")
+            changed = sum(x["changed"] for x in corrected["segments"])
+            print(f"تصحيح المصطلحات: اتعدل {changed} من {len(results)} مقطع -> {corrected_path}")
+        except Exception as e:
+            print(f"تنبيه: تصحيح المصطلحات فشل ({e})، والتفريغ الأصلي سليم زي ما هو.")
+
     print("\nخلصنا. الملفات:")
     print(" -", txt_path)
     print(" -", json_path, "(ده اللي هيدخل على الـ RAG)")

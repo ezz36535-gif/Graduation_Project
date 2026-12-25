@@ -19,3 +19,5 @@ transcriptions/
 !sample_transcript.json
 RAG/README.md
 Transcript/README.md
+
+service_data/

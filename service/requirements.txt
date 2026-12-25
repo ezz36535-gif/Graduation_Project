@@ -1,0 +1,11 @@
+# إصدارات مجربة فعليًا في اختبار v3 (2026-12-25، Python 3.12)
+fastapi==0.168.5
+uvicorn==0.58.0
+python-multipart==0.0.37
+pydantic==2.14.4
+# الخدمة بتستورد كود الـ RAG، فمحتاجة مكتباته كمان:
+sentence-transformers==6.3.0
+chromadb==1.5.9
+google-genai==3.12.0
+# التفريغ بيشتغل كعملية منفصلة بـ Transcript/requirements.txt
+# (faster-whisper). لو البيئات منفصلة حدد TRANSCRIBE_PYTHON.
